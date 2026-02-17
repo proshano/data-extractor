@@ -22,13 +22,13 @@ import {
   stopLlamaServerOnPageUnload,
   runExtractionJob,
   testBatch,
-  testFeature,
 } from "./api";
 import type {
   CsvLoadResponse,
   ExtractionJobResponse,
   ExperimentProfile,
   Feature,
+  FeatureExperimentState,
   FeatureTestResult,
   HuggingFaceGgufFile,
   HuggingFaceGgufModel,
@@ -40,6 +40,7 @@ import type {
 } from "./types";
 
 const DEFAULT_FEATURE: Feature = {
+  id: "",
   name: "feature_1",
   description: "",
   missing_value_rule: "NA",
@@ -66,23 +67,7 @@ const DEFAULT_EXPERIMENT: ExperimentProfile = {
   },
 };
 
-const DEFAULT_SESSION: SessionState = {
-  version: 1,
-  csv_path: "",
-  csv_cache: null,
-  schema_path: "",
-  llama_url: "http://127.0.0.1:8080",
-  temperature: 0,
-  max_retries: 5,
-  id_column: "",
-  report_column: "",
-  sample_index: 1,
-  server_model: "",
-  features: [cloneFeature(DEFAULT_FEATURE)],
-  experiment_profiles: [cloneExperiment(DEFAULT_EXPERIMENT)],
-  active_experiment_id: DEFAULT_EXPERIMENT.id,
-  active_experiment_ids: [DEFAULT_EXPERIMENT.id],
-};
+const DEFAULT_SESSION: SessionState = createDefaultSession();
 
 type TabKey = "setup" | "schema" | "experiments" | "test" | "production";
 type ToastKind = "success" | "error" | "info";
@@ -166,8 +151,23 @@ const SCHEMA_PICKER_TYPES = [
   },
 ];
 
-function cloneFeature(feature: Feature): Feature {
+function createFeatureId(name: string, index: number): string {
+  const safeName = name.trim() || `feature_${index + 1}`;
+  const nonce = Math.random().toString(16).slice(2, 8);
+  return `${safeName}_${Date.now()}_${nonce}`;
+}
+
+function ensureFeatureId(feature: Feature, index: number): string {
+  const existing = String(feature.id ?? "").trim();
+  if (existing) {
+    return existing;
+  }
+  return createFeatureId(feature.name ?? "", index);
+}
+
+function cloneFeature(feature: Feature, index = 0): Feature {
   return {
+    id: ensureFeatureId(feature, index),
     name: feature.name,
     description: feature.description,
     missing_value_rule: feature.missing_value_rule,
@@ -199,6 +199,15 @@ function cloneExperiment(experiment: ExperimentProfile): ExperimentProfile {
       instructions: experiment.judge?.instructions ?? "",
       acceptance_threshold: clampJudgeThreshold(experiment.judge?.acceptance_threshold ?? 0.6),
     },
+  };
+}
+
+function createDefaultFeatureExperimentState(): FeatureExperimentState {
+  const baseline = cloneExperiment(DEFAULT_EXPERIMENT);
+  return {
+    experiment_profiles: [baseline],
+    active_experiment_id: baseline.id,
+    active_experiment_ids: [baseline.id],
   };
 }
 
@@ -250,6 +259,33 @@ function normalizeExperimentList(
   return normalized;
 }
 
+function cloneExperimentList(experiments: ExperimentProfile[]): ExperimentProfile[] {
+  return experiments.map((experiment) => cloneExperiment(experiment));
+}
+
+function buildFeatureExperimentState(
+  experiments: ExperimentProfile[],
+  rawActiveId: unknown,
+  rawActiveIds: unknown,
+): FeatureExperimentState {
+  const normalizedExperiments = normalizeExperimentList(experiments);
+  const resolvedActiveId = normalizedExperiments.some(
+    (profile) => profile.id === String(rawActiveId ?? ""),
+  )
+    ? String(rawActiveId)
+    : normalizedExperiments[0].id;
+  const resolvedActiveIds = normalizeActiveExperimentIds(
+    rawActiveIds,
+    normalizedExperiments,
+    resolvedActiveId,
+  );
+  return {
+    experiment_profiles: cloneExperimentList(normalizedExperiments),
+    active_experiment_id: resolvedActiveId,
+    active_experiment_ids: resolvedActiveIds,
+  };
+}
+
 function normalizeActiveExperimentIds(
   rawIds: unknown,
   experiments: ExperimentProfile[],
@@ -277,13 +313,77 @@ function normalizeActiveExperimentIds(
   return experiments[0]?.id ? [experiments[0].id] : [];
 }
 
+function createDefaultSession(): SessionState {
+  const initialFeature = cloneFeature(DEFAULT_FEATURE, 0);
+  return {
+    version: 1,
+    csv_path: "",
+    csv_cache: null,
+    schema_path: "",
+    llama_url: "http://127.0.0.1:8080",
+    temperature: 0,
+    max_retries: 5,
+    id_column: "",
+    report_column: "",
+    sample_index: 1,
+    server_model: "",
+    features: [initialFeature],
+    feature_experiments: {
+      [initialFeature.id]: createDefaultFeatureExperimentState(),
+    },
+  };
+}
+
 function normalizeFeatureList(features: Feature[] | undefined | null): Feature[] {
   if (!Array.isArray(features) || features.length === 0) {
-    return [cloneFeature(DEFAULT_FEATURE)];
+    return [cloneFeature(DEFAULT_FEATURE, 0)];
   }
   return features
     .filter((f): f is Feature => f != null && typeof f === "object" && typeof (f as Feature).name === "string")
-    .map((feature) => cloneFeature(feature as Feature));
+    .map((feature, index) => cloneFeature(feature as Feature, index));
+}
+
+function normalizeFeatureExperiments(
+  rawByFeature: unknown,
+  features: Feature[],
+  legacyExperiments: ExperimentProfile[],
+  legacyActiveId: unknown,
+  legacyActiveIds: unknown,
+): Record<string, FeatureExperimentState> {
+  const byFeature =
+    rawByFeature && typeof rawByFeature === "object"
+      ? (rawByFeature as Record<string, unknown>)
+      : {};
+  const fallbackState = buildFeatureExperimentState(
+    legacyExperiments.length > 0 ? legacyExperiments : [cloneExperiment(DEFAULT_EXPERIMENT)],
+    legacyActiveId,
+    legacyActiveIds,
+  );
+
+  const result: Record<string, FeatureExperimentState> = {};
+  for (const feature of features) {
+    const featureId = feature.id;
+    const raw = byFeature[featureId];
+    if (raw && typeof raw === "object") {
+      const payload = raw as Record<string, unknown>;
+      const experiments = Array.isArray(payload.experiment_profiles)
+        ? (payload.experiment_profiles as ExperimentProfile[])
+        : [];
+      result[featureId] = buildFeatureExperimentState(
+        experiments.length > 0 ? experiments : fallbackState.experiment_profiles,
+        payload.active_experiment_id,
+        payload.active_experiment_ids,
+      );
+    } else {
+      result[featureId] = buildFeatureExperimentState(
+        fallbackState.experiment_profiles,
+        fallbackState.active_experiment_id,
+        fallbackState.active_experiment_ids,
+      );
+    }
+  }
+
+  return result;
 }
 
 function parsePortFromLlamaUrl(value: string): number {
@@ -362,6 +462,7 @@ function normalizeSchemaFeature(rawFeature: unknown, index: number): Feature {
   const typeHint = String(feature.type_hint ?? "").trim();
 
   return {
+    id: ensureFeatureId({ id: "", name } as Feature, index),
     name,
     description,
     missing_value_rule: missingValueRule,
@@ -560,6 +661,7 @@ function App() {
   const [selectedFileName, setSelectedFileName] = useState("");
   const [selectedCsvFile, setSelectedCsvFile] = useState<File | null>(null);
   const [selectedFeatureIndex, setSelectedFeatureIndex] = useState(0);
+  const [allowedValuesDrafts, setAllowedValuesDrafts] = useState<Record<number, string>>({});
   const [selectedExperimentIndex, setSelectedExperimentIndex] = useState(0);
   const [localModelPaths, setLocalModelPaths] = useState<string[]>([]);
   const [selectedLocalModelPath, setSelectedLocalModelPath] = useState("");
@@ -828,21 +930,6 @@ function App() {
     },
   });
 
-  const testFeatureMutation = useMutation({
-    mutationFn: testFeature,
-    onSuccess: (data) => {
-      setSingleResult(data);
-      if (data.status === "ok") {
-        addToast(`Feature tested: ${data.feature_name}`, "success");
-      } else {
-        addToast(`${data.feature_name}: ${data.error}`, "error");
-      }
-    },
-    onError: (error: Error) => {
-      addToast(error.message, "error");
-    },
-  });
-
   const testBatchMutation = useMutation({
     mutationFn: testBatch,
     onSuccess: (data, variables) => {
@@ -904,31 +991,37 @@ function App() {
     },
   });
 
-  const selectedExperiment = session.experiment_profiles[selectedExperimentIndex] ?? null;
+  const selectedFeature = session.features[selectedFeatureIndex] ?? null;
+  const selectedFeatureId = selectedFeature?.id ?? "";
+  const featureExperimentState = useMemo(() => {
+    if (!selectedFeatureId) {
+      return createDefaultFeatureExperimentState();
+    }
+    return session.feature_experiments[selectedFeatureId] ?? createDefaultFeatureExperimentState();
+  }, [selectedFeatureId, session.feature_experiments]);
+
+  const experimentProfiles = featureExperimentState.experiment_profiles;
+  const activeExperimentId = featureExperimentState.active_experiment_id;
+  const activeExperimentIds = featureExperimentState.active_experiment_ids;
+
+  const selectedExperiment = experimentProfiles[selectedExperimentIndex] ?? null;
   const activeExperiment = useMemo(() => {
-    const profileById = session.experiment_profiles.find(
-      (profile) => profile.id === session.active_experiment_id,
-    );
+    const profileById = experimentProfiles.find((profile) => profile.id === activeExperimentId);
     if (profileById) {
       return profileById;
     }
-    return session.experiment_profiles[0] ?? null;
-  }, [session.experiment_profiles, session.active_experiment_id]);
+    return experimentProfiles[0] ?? null;
+  }, [experimentProfiles, activeExperimentId]);
+  const activeExperimentName = activeExperiment?.name || "No experiment selected";
   const activeRunExperimentIds = useMemo(
-    () =>
-      normalizeActiveExperimentIds(
-        session.active_experiment_ids,
-        session.experiment_profiles,
-        session.active_experiment_id,
-      ),
-    [session.active_experiment_ids, session.experiment_profiles, session.active_experiment_id],
+    () => normalizeActiveExperimentIds(activeExperimentIds, experimentProfiles, activeExperimentId),
+    [activeExperimentIds, experimentProfiles, activeExperimentId],
   );
   const activeRunExperiments = useMemo(
-    () => session.experiment_profiles.filter((profile) => activeRunExperimentIds.includes(profile.id)),
-    [session.experiment_profiles, activeRunExperimentIds],
+    () => experimentProfiles.filter((profile) => activeRunExperimentIds.includes(profile.id)),
+    [experimentProfiles, activeRunExperimentIds],
   );
 
-  const selectedFeature = session.features[selectedFeatureIndex] ?? null;
   const selectedTypeHintValue = (selectedFeature?.type_hint ?? "string").trim() || "string";
   const typeHintOptions = useMemo(() => {
     if (TYPE_HINT_OPTIONS.some((option) => option.value === selectedTypeHintValue)) {
@@ -1036,16 +1129,23 @@ function App() {
     const loaded = sessionQuery.data as Partial<SessionState>;
     const restoredFeatures = normalizeFeatureList(loaded.features);
     const restoredCsvCache = normalizeCsvCache(loaded.csv_cache);
-    const restoredExperiments = normalizeExperimentList(loaded.experiment_profiles);
-    const restoredActiveExperimentId = restoredExperiments.some(
+    const restoredLegacyExperiments = normalizeExperimentList(loaded.experiment_profiles);
+    const restoredLegacyActiveExperimentId = restoredLegacyExperiments.some(
       (profile) => profile.id === loaded.active_experiment_id,
     )
       ? String(loaded.active_experiment_id)
-      : restoredExperiments[0].id;
-    const restoredActiveExperimentIds = normalizeActiveExperimentIds(
+      : restoredLegacyExperiments[0].id;
+    const restoredLegacyActiveExperimentIds = normalizeActiveExperimentIds(
       loaded.active_experiment_ids,
-      restoredExperiments,
-      restoredActiveExperimentId,
+      restoredLegacyExperiments,
+      restoredLegacyActiveExperimentId,
+    );
+    const restoredFeatureExperiments = normalizeFeatureExperiments(
+      (loaded as Record<string, unknown>).feature_experiments,
+      restoredFeatures,
+      restoredLegacyExperiments,
+      restoredLegacyActiveExperimentId,
+      restoredLegacyActiveExperimentIds,
     );
     setCsvData(restoredCsvCache);
     setSession({
@@ -1061,9 +1161,7 @@ function App() {
       sample_index: Number(loaded.sample_index ?? DEFAULT_SESSION.sample_index),
       server_model: String(loaded.server_model ?? ""),
       features: restoredFeatures,
-      experiment_profiles: restoredExperiments,
-      active_experiment_id: restoredActiveExperimentId,
-      active_experiment_ids: restoredActiveExperimentIds,
+      feature_experiments: restoredFeatureExperiments,
     });
     setLlamaPort(parsePortFromLlamaUrl(String(loaded.llama_url ?? DEFAULT_SESSION.llama_url)));
     setSessionLoaded(true);
@@ -1234,67 +1332,54 @@ function App() {
   }, [session.features.length]);
 
   useEffect(() => {
-    setSelectedExperimentIndex((prev) => {
-      const maxIndex = Math.max(0, session.experiment_profiles.length - 1);
-      return Math.max(0, Math.min(prev, maxIndex));
+    if (!sessionLoaded) {
+      return;
+    }
+    setSession((prev) => {
+      const nextMap = { ...prev.feature_experiments };
+      const featureIds = new Set(prev.features.map((feature) => feature.id));
+      let changed = false;
+
+      for (const feature of prev.features) {
+        if (!nextMap[feature.id]) {
+          nextMap[feature.id] = createDefaultFeatureExperimentState();
+          changed = true;
+        }
+      }
+
+      for (const existingId of Object.keys(nextMap)) {
+        if (!featureIds.has(existingId)) {
+          delete nextMap[existingId];
+          changed = true;
+        }
+      }
+
+      if (!changed) {
+        return prev;
+      }
+      return { ...prev, feature_experiments: nextMap };
     });
-  }, [session.experiment_profiles.length]);
+  }, [session.features, sessionLoaded]);
 
   useEffect(() => {
-    if (session.experiment_profiles.length === 0) {
+    if (!selectedFeatureId) {
       return;
     }
-    const hasActiveExperiment = session.experiment_profiles.some(
-      (profile) => profile.id === session.active_experiment_id,
-    );
-    if (hasActiveExperiment) {
-      return;
-    }
-    setSession((prev) => ({
-      ...prev,
-      active_experiment_id: prev.experiment_profiles[0]?.id ?? DEFAULT_EXPERIMENT_ID,
-    }));
-  }, [session.experiment_profiles, session.active_experiment_id]);
+    const maxIndex = Math.max(0, experimentProfiles.length - 1);
+    setSelectedExperimentIndex((prev) => Math.max(0, Math.min(prev, maxIndex)));
+  }, [experimentProfiles.length, selectedFeatureId]);
 
   useEffect(() => {
-    if (session.experiment_profiles.length === 0) {
+    if (!selectedFeatureId || experimentProfiles.length === 0) {
       return;
     }
-
-    const normalizedActiveIds = normalizeActiveExperimentIds(
-      session.active_experiment_ids,
-      session.experiment_profiles,
-      session.active_experiment_id,
-    );
-    const currentActiveIds = Array.isArray(session.active_experiment_ids)
-      ? session.active_experiment_ids
-      : [];
-    const unchanged =
-      normalizedActiveIds.length === currentActiveIds.length &&
-      normalizedActiveIds.every((experimentId, index) => experimentId === currentActiveIds[index]);
-
-    if (unchanged) {
-      return;
-    }
-
-    setSession((prev) => ({
-      ...prev,
-      active_experiment_ids: normalizedActiveIds,
-    }));
-  }, [
-    session.active_experiment_ids,
-    session.active_experiment_id,
-    session.experiment_profiles,
-  ]);
-
-  useEffect(() => {
-    const nextIndex = session.experiment_profiles.findIndex(
-      (profile) => profile.id === session.active_experiment_id,
-    );
+    const nextIndex = experimentProfiles.findIndex((profile) => profile.id === activeExperimentId);
     if (nextIndex >= 0) {
       setSelectedExperimentIndex(nextIndex);
+    } else {
+      setSelectedExperimentIndex(0);
     }
-  }, [session.experiment_profiles, session.active_experiment_id]);
+  }, [experimentProfiles, activeExperimentId, selectedFeatureId]);
 
   function addToast(message: string, kind: ToastKind): void {
     const id = Date.now() + Math.floor(Math.random() * 1000);
@@ -1311,8 +1396,67 @@ function App() {
       if (!current) {
         return prev;
       }
-      nextFeatures[index] = { ...current, ...patch };
-      return { ...prev, features: nextFeatures };
+      const updatedFeature = { ...current, ...patch };
+      nextFeatures[index] = updatedFeature;
+
+      if (patch.prompt === undefined) {
+        return { ...prev, features: nextFeatures };
+      }
+
+      const featureId = updatedFeature.id;
+      const currentExperimentState = prev.feature_experiments[featureId];
+      if (!currentExperimentState) {
+        return { ...prev, features: nextFeatures };
+      }
+
+      const nextExperiments = currentExperimentState.experiment_profiles.map((experiment, idx) => {
+        const isBaseline = experiment.id === DEFAULT_EXPERIMENT_ID || idx === 0;
+        if (!isBaseline) {
+          return experiment;
+        }
+        return cloneExperiment({
+          ...experiment,
+          extraction_instructions: String(patch.prompt ?? ""),
+        });
+      });
+
+      return {
+        ...prev,
+        features: nextFeatures,
+        feature_experiments: {
+          ...prev.feature_experiments,
+          [featureId]: {
+            ...currentExperimentState,
+            experiment_profiles: nextExperiments,
+          },
+        },
+      };
+    });
+  }
+
+  function updateFeatureExperimentState(
+    featureId: string,
+    updater: (current: FeatureExperimentState) => FeatureExperimentState,
+  ): void {
+    if (!featureId) {
+      return;
+    }
+    setSession((prev) => {
+      const current = prev.feature_experiments[featureId];
+      if (!current) {
+        return prev;
+      }
+      const nextState = updater(current);
+      if (nextState === current) {
+        return prev;
+      }
+      return {
+        ...prev,
+        feature_experiments: {
+          ...prev.feature_experiments,
+          [featureId]: nextState,
+        },
+      };
     });
   }
 
@@ -1322,8 +1466,15 @@ function App() {
       const nextFeature: Feature = cloneFeature({
         ...DEFAULT_FEATURE,
         name: `feature_${nextIndex}`,
-      });
-      return { ...prev, features: [...prev.features, nextFeature] };
+      }, prev.features.length);
+      return {
+        ...prev,
+        features: [...prev.features, nextFeature],
+        feature_experiments: {
+          ...prev.feature_experiments,
+          [nextFeature.id]: createDefaultFeatureExperimentState(),
+        },
+      };
     });
     setSelectedFeatureIndex(session.features.length);
   }
@@ -1334,33 +1485,35 @@ function App() {
     }
     setSession((prev) => {
       const nextFeatures = prev.features.filter((_, index) => index !== selectedFeatureIndex);
-      return { ...prev, features: normalizeFeatureList(nextFeatures) };
+      const nextFeatureExperiments = { ...prev.feature_experiments };
+      delete nextFeatureExperiments[selectedFeature.id];
+      return { ...prev, features: normalizeFeatureList(nextFeatures), feature_experiments: nextFeatureExperiments };
     });
     setSelectedFeatureIndex((prev) => Math.max(0, prev - 1));
   }
 
   function updateExperiment(index: number, patch: Partial<ExperimentProfile>): void {
-    setSession((prev) => {
-      const nextExperiments = [...prev.experiment_profiles];
+    updateFeatureExperimentState(selectedFeatureId, (currentState) => {
+      const nextExperiments = [...currentState.experiment_profiles];
       const current = nextExperiments[index];
       if (!current) {
-        return prev;
+        return currentState;
       }
       nextExperiments[index] = cloneExperiment({
         ...current,
         ...patch,
         judge: current.judge,
       });
-      return { ...prev, experiment_profiles: nextExperiments };
+      return { ...currentState, experiment_profiles: nextExperiments };
     });
   }
 
   function updateExperimentJudge(index: number, patch: Partial<ExperimentProfile["judge"]>): void {
-    setSession((prev) => {
-      const nextExperiments = [...prev.experiment_profiles];
+    updateFeatureExperimentState(selectedFeatureId, (currentState) => {
+      const nextExperiments = [...currentState.experiment_profiles];
       const current = nextExperiments[index];
       if (!current) {
-        return prev;
+        return currentState;
       }
       nextExperiments[index] = cloneExperiment({
         ...current,
@@ -1372,13 +1525,13 @@ function App() {
           ),
         },
       });
-      return { ...prev, experiment_profiles: nextExperiments };
+      return { ...currentState, experiment_profiles: nextExperiments };
     });
   }
 
   function handleAddExperiment(): void {
-    setSession((prev) => {
-      const nextPosition = prev.experiment_profiles.length + 1;
+    updateFeatureExperimentState(selectedFeatureId, (currentState) => {
+      const nextPosition = currentState.experiment_profiles.length + 1;
       const name = `Experiment ${nextPosition}`;
       const nextExperiment = cloneExperiment({
         ...DEFAULT_EXPERIMENT,
@@ -1386,31 +1539,31 @@ function App() {
         name,
       });
       return {
-        ...prev,
-        experiment_profiles: [...prev.experiment_profiles, nextExperiment],
+        ...currentState,
+        experiment_profiles: [...currentState.experiment_profiles, nextExperiment],
         active_experiment_id: nextExperiment.id,
-        active_experiment_ids: [...new Set([...prev.active_experiment_ids, nextExperiment.id])],
+        active_experiment_ids: [...new Set([...currentState.active_experiment_ids, nextExperiment.id])],
       };
     });
-    setSelectedExperimentIndex(session.experiment_profiles.length);
+    setSelectedExperimentIndex(experimentProfiles.length);
   }
 
   function handleDeleteExperiment(): void {
     if (!selectedExperiment) {
       return;
     }
-    setSession((prev) => {
-      const remaining = prev.experiment_profiles.filter((_, index) => index !== selectedExperimentIndex);
+    updateFeatureExperimentState(selectedFeatureId, (currentState) => {
+      const remaining = currentState.experiment_profiles.filter((_, index) => index !== selectedExperimentIndex);
       const normalized = normalizeExperimentList(remaining);
-      const hasActive = normalized.some((profile) => profile.id === prev.active_experiment_id);
-      const nextPrimaryExperimentId = hasActive ? prev.active_experiment_id : normalized[0].id;
+      const hasActive = normalized.some((profile) => profile.id === currentState.active_experiment_id);
+      const nextPrimaryExperimentId = hasActive ? currentState.active_experiment_id : normalized[0].id;
       const nextActiveExperimentIds = normalizeActiveExperimentIds(
-        prev.active_experiment_ids,
+        currentState.active_experiment_ids,
         normalized,
         nextPrimaryExperimentId,
       );
       return {
-        ...prev,
+        ...currentState,
         experiment_profiles: normalized,
         active_experiment_id: nextPrimaryExperimentId,
         active_experiment_ids: nextActiveExperimentIds,
@@ -1420,39 +1573,41 @@ function App() {
   }
 
   function setActiveExperiment(experimentId: string): void {
-    setSession((prev) => {
-      if (!prev.experiment_profiles.some((profile) => profile.id === experimentId)) {
-        return prev;
+    updateFeatureExperimentState(selectedFeatureId, (currentState) => {
+      if (!currentState.experiment_profiles.some((profile) => profile.id === experimentId)) {
+        return currentState;
       }
       return {
-        ...prev,
+        ...currentState,
         active_experiment_id: experimentId,
-        active_experiment_ids: prev.active_experiment_ids.includes(experimentId)
-          ? prev.active_experiment_ids
-          : [...prev.active_experiment_ids, experimentId],
+        active_experiment_ids: currentState.active_experiment_ids.includes(experimentId)
+          ? currentState.active_experiment_ids
+          : [...currentState.active_experiment_ids, experimentId],
       };
     });
   }
 
   function setRunExperimentEnabled(experimentId: string, enabled: boolean): void {
-    setSession((prev) => {
-      if (!prev.experiment_profiles.some((profile) => profile.id === experimentId)) {
-        return prev;
+    updateFeatureExperimentState(selectedFeatureId, (currentState) => {
+      if (!currentState.experiment_profiles.some((profile) => profile.id === experimentId)) {
+        return currentState;
       }
 
       const nextActiveIds = enabled
-        ? [...new Set([...prev.active_experiment_ids, experimentId])]
-        : prev.active_experiment_ids.filter((id) => id !== experimentId);
+        ? [...new Set([...currentState.active_experiment_ids, experimentId])]
+        : currentState.active_experiment_ids.filter((id) => id !== experimentId);
 
-      if (nextActiveIds.length === prev.active_experiment_ids.length) {
-        const unchanged = nextActiveIds.every((id, index) => id === prev.active_experiment_ids[index]);
+      if (nextActiveIds.length === currentState.active_experiment_ids.length) {
+        const unchanged = nextActiveIds.every(
+          (id, index) => id === currentState.active_experiment_ids[index],
+        );
         if (unchanged) {
-          return prev;
+          return currentState;
         }
       }
 
       return {
-        ...prev,
+        ...currentState,
         active_experiment_ids: nextActiveIds,
       };
     });
@@ -1502,11 +1657,16 @@ function App() {
   async function applySchemaFromFile(file: File, handle: SchemaFileHandle | null): Promise<void> {
     const content = await file.text();
     const features = parseSchemaFeaturesFromJson(content);
+    const nextFeatureExperiments: Record<string, FeatureExperimentState> = {};
+    for (const feature of features) {
+      nextFeatureExperiments[feature.id] = createDefaultFeatureExperimentState();
+    }
     setSchemaFileHandle(handle);
     setSession((prev) => ({
       ...prev,
       schema_path: "",
       features,
+      feature_experiments: nextFeatureExperiments,
     }));
     setSelectedFeatureIndex(0);
     addToast(`Feature set loaded from ${file.name}.`, "success");
@@ -1654,12 +1814,12 @@ function App() {
       addToast("Select a feature first.", "error");
       return;
     }
-    if (!activeExperiment) {
-      addToast("Create an experiment profile first.", "error");
+    if (activeRunExperiments.length === 0) {
+      addToast("Select at least one experiment profile for runs.", "error");
       return;
     }
-    if (!reportText.trim()) {
-      addToast("Report text is empty.", "error");
+    if (selectedBatchReports.length === 0) {
+      addToast("No valid reports found in the selected range.", "error");
       return;
     }
 
@@ -1669,26 +1829,44 @@ function App() {
     }
 
     try {
-      const resolvedJudge = resolveJudgeConfigForRun(activeExperiment.judge);
-      if (activeExperiment.judge.enabled && !resolvedJudge.enabled) {
-        addToast("Judge pass enabled but no judge model selected. Judge is skipped.", "info");
+      const primaryExperiment = activeRunExperiments[0];
+      if (!primaryExperiment) {
+        addToast("Select at least one experiment profile for runs.", "error");
+        return;
       }
-      setPendingRunExperimentNames([activeExperiment.name]);
-      await testFeatureMutation.mutateAsync({
-        feature: selectedFeature,
-        reportText,
+      const primaryJudge = resolveJudgeConfigForRun(primaryExperiment.judge);
+      const judgeSkippedProfiles = activeRunExperiments
+        .filter((experiment) => experiment.judge.enabled && !resolveJudgeConfigForRun(experiment.judge).enabled)
+        .map((experiment) => experiment.name);
+      if (judgeSkippedProfiles.length > 0) {
+        addToast(`Judge skipped (no model selected): ${judgeSkippedProfiles.join(", ")}.`, "info");
+      }
+      setPendingRunExperimentNames(activeRunExperiments.map((experiment) => experiment.name));
+      await testBatchMutation.mutateAsync({
+        features: [selectedFeature],
+        reports: selectedBatchReports,
         llamaUrl: `http://127.0.0.1:${llamaPort}`,
         temperature: session.temperature,
         maxRetries: session.max_retries,
         model: "",
-        experimentId: activeExperiment.id,
-        experimentName: activeExperiment.name,
-        systemInstructions: activeExperiment.system_instructions,
-        extractionInstructions: activeExperiment.extraction_instructions,
-        reasoningMode: activeExperiment.reasoning_mode,
-        reasoningInstructions: activeExperiment.reasoning_instructions,
-        outputInstructions: activeExperiment.output_instructions,
-        judge: resolvedJudge,
+        experimentId: primaryExperiment.id,
+        experimentName: primaryExperiment.name,
+        systemInstructions: primaryExperiment.system_instructions,
+        extractionInstructions: primaryExperiment.extraction_instructions,
+        reasoningMode: primaryExperiment.reasoning_mode,
+        reasoningInstructions: primaryExperiment.reasoning_instructions,
+        outputInstructions: primaryExperiment.output_instructions,
+        judge: primaryJudge,
+        experiments: activeRunExperiments.map((experiment) => ({
+          judge: resolveJudgeConfigForRun(experiment.judge),
+          id: experiment.id,
+          name: experiment.name,
+          systemInstructions: experiment.system_instructions,
+          extractionInstructions: experiment.extraction_instructions,
+          reasoningMode: experiment.reasoning_mode,
+          reasoningInstructions: experiment.reasoning_instructions,
+          outputInstructions: experiment.output_instructions,
+        })),
       });
     } catch {
       // Error toast is handled by mutation onError.
@@ -2097,6 +2275,53 @@ function App() {
     ];
   }, [reportResults, flatResults, selectedSampleRow, reportText, activeExperiment?.id, activeExperiment?.name]);
 
+  const summaryPreviewRows = useMemo(() => {
+    if (displayReportResults.length === 0) {
+      return [];
+    }
+    const selectedName = selectedFeature?.name?.trim() ?? "";
+    const experimentNames = activeRunExperiments.map((experiment) => experiment.name);
+    const rowsByKey = new Map<string, {
+      reportIndex: number;
+      rowNumber: number | null;
+      valuesByExperiment: Record<string, { value: string; status: string; durationMs: number | null }>;
+    }>();
+
+    for (const report of displayReportResults) {
+      const key = `${report.report_index}-${report.row_number ?? "manual"}`;
+      if (!rowsByKey.has(key)) {
+        rowsByKey.set(key, {
+          reportIndex: report.report_index,
+          rowNumber: report.row_number,
+          valuesByExperiment: {},
+        });
+      }
+
+      const target = rowsByKey.get(key);
+      if (!target) {
+        continue;
+      }
+      const experimentLabel = report.experiment_name || activeExperimentName || "Primary";
+      const match = selectedName
+        ? report.results.find((result) => result.feature_name === selectedName)
+        : report.results[0];
+      target.valuesByExperiment[experimentLabel] = {
+        value: match?.value ?? "",
+        status: match?.status ?? "",
+        durationMs: typeof match?.duration_ms === "number" ? match.duration_ms : null,
+      };
+    }
+
+    const rows = Array.from(rowsByKey.values());
+    const orderedExperimentNames = experimentNames.length > 0 ? experimentNames : [activeExperimentName || "Primary"];
+    return rows.map((row) => ({
+      reportIndex: row.reportIndex,
+      rowNumber: row.rowNumber,
+      orderedExperimentNames,
+      valuesByExperiment: row.valuesByExperiment,
+    }));
+  }, [displayReportResults, selectedFeature?.name, activeRunExperiments, activeExperimentName]);
+
   const reportsTotal = jobQuery.data?.reports_total ?? (jobId ? requestedBatchSize : 0);
   const reportsCompleted = jobQuery.data?.reports_completed ?? displayReportResults.length;
   const currentJobStatus = jobQuery.data?.status ?? "idle";
@@ -2145,7 +2370,6 @@ function App() {
   const apiOnline = healthQuery.data?.status === "ok";
   const csvSummary = csvData ? `${csvData.row_count.toLocaleString()} rows loaded` : "No CSV loaded";
   const activeFeature = selectedFeature?.name || "No feature selected";
-  const activeExperimentName = activeExperiment?.name || "No experiment selected";
   const activeExperimentJudgeConfigured = activeExperiment
     ? resolveJudgeConfigForRun(activeExperiment.judge).enabled
     : false;
@@ -2768,19 +2992,27 @@ function App() {
                 </div>
 
                 <label>
-                  Allowed values (optional, comma separated)
+                  Allowed values (optional, comma separated; no spaces)
                   <input
-                    value={(selectedFeature.allowed_values ?? []).join(", ")}
+                    value={allowedValuesDrafts[selectedFeatureIndex] ?? (selectedFeature.allowed_values ?? []).join(",")}
                     onChange={(event) => {
-                      const allowedValues = event.target.value
-                        .split(",")
-                        .map((part) => part.trim())
-                        .filter(Boolean);
+                      const normalized = event.target.value
+                        .replace(/\s+/g, "")
+                        .replace(/[;|:]+/g, ",");
+                      setAllowedValuesDrafts((prev) => ({ ...prev, [selectedFeatureIndex]: normalized }));
+                      const allowedValues = normalized.split(",").filter(Boolean);
                       updateFeature(selectedFeatureIndex, {
                         allowed_values: allowedValues.length > 0 ? allowedValues : undefined,
                       });
                     }}
-                    placeholder="normal, reduced, NA"
+                    onBlur={() => {
+                      const normalized = (allowedValuesDrafts[selectedFeatureIndex] ?? "")
+                        .replace(/\s+/g, "")
+                        .replace(/[;|:]+/g, ",");
+                      const cleaned = normalized.split(",").filter(Boolean).join(",");
+                      setAllowedValuesDrafts((prev) => ({ ...prev, [selectedFeatureIndex]: cleaned }));
+                    }}
+                    placeholder="normal,reduced,NA"
                   />
                 </label>
                 <p className="muted">
@@ -2807,7 +3039,7 @@ function App() {
           <aside className="panel card feature-list">
             <div className="section-title">
               <h2>Experiment Profiles</h2>
-              <p>{session.experiment_profiles.length} prompt variants in this session.</p>
+              <p>{experimentProfiles.length} prompt variants for this feature.</p>
             </div>
             <div className="action-row">
               <button className="btn btn-primary" onClick={handleAddExperiment} type="button">
@@ -2818,16 +3050,16 @@ function App() {
               </button>
             </div>
             <ul>
-              {session.experiment_profiles.map((experiment, index) => (
+              {experimentProfiles.map((experiment, index) => (
                 <li key={experiment.id}>
                   <button
                     type="button"
                     className={`feature-item ${index === selectedExperimentIndex ? "selected" : ""}`}
                     onClick={() => setSelectedExperimentIndex(index)}
-                    aria-current={session.active_experiment_id === experiment.id ? "true" : undefined}
+                    aria-current={activeExperimentId === experiment.id ? "true" : undefined}
                   >
                     {experiment.name}
-                    {session.active_experiment_id === experiment.id ? " • primary" : ""}
+                    {activeExperimentId === experiment.id ? " • primary" : ""}
                     {activeRunExperimentIds.includes(experiment.id) ? " • run" : ""}
                   </button>
                 </li>
@@ -2838,6 +3070,7 @@ function App() {
           <article className="panel card feature-editor">
             <div className="section-title">
               <h2>Prompt Strategy Editor</h2>
+              <p>Feature: <b>{selectedFeature?.name || "No feature selected"}</b></p>
               <p>Active profile for runs: <b>{activeExperimentName}</b></p>
             </div>
 
@@ -2846,11 +3079,11 @@ function App() {
               <>
                 <div className="action-row">
                   <button
-                    className={`btn ${session.active_experiment_id === selectedExperiment.id ? "btn-primary" : "btn-secondary"}`}
+                    className={`btn ${activeExperimentId === selectedExperiment.id ? "btn-primary" : "btn-secondary"}`}
                     onClick={() => setActiveExperiment(selectedExperiment.id)}
                     type="button"
                   >
-                    {session.active_experiment_id === selectedExperiment.id
+                    {activeExperimentId === selectedExperiment.id
                       ? "Primary for single tests"
                       : "Set as primary for single tests"}
                   </button>
@@ -3048,17 +3281,17 @@ function App() {
             <label>
               Primary experiment profile (single-feature test)
               <select
-                value={session.active_experiment_id}
+                value={activeExperimentId}
                 onChange={(event) => {
                   const nextId = event.target.value;
                   setActiveExperiment(nextId);
-                  const nextIndex = session.experiment_profiles.findIndex((profile) => profile.id === nextId);
+                  const nextIndex = experimentProfiles.findIndex((profile) => profile.id === nextId);
                   if (nextIndex >= 0) {
                     setSelectedExperimentIndex(nextIndex);
                   }
                 }}
               >
-                {session.experiment_profiles.map((profile) => (
+                {experimentProfiles.map((profile) => (
                   <option key={profile.id} value={profile.id}>
                     {profile.name}
                   </option>
@@ -3071,7 +3304,7 @@ function App() {
                 <h3>Experiments for full runs</h3>
                 <p>Select one or more setups to execute in the same batch.</p>
               </div>
-              {session.experiment_profiles.map((profile) => (
+              {experimentProfiles.map((profile) => (
                 <label key={`run-select-${profile.id}`} className="checkbox-row">
                   <input
                     type="checkbox"
@@ -3117,6 +3350,7 @@ function App() {
               x <b>{activeRunExperiments.length}</b> experiment(s) from column <b>{session.report_column}</b>.
             </p>
             <div className="meta-grid">
+              <div>Selected feature: <b>{selectedFeature?.name || "None"}</b></div>
               <div>Primary profile: <b>{activeExperimentName}</b></div>
               <div>Batch profiles: <b>{activeRunExperimentNames}</b></div>
               <div>Reasoning: {activeExperiment?.reasoning_mode ?? "direct"}</div>
@@ -3149,13 +3383,18 @@ function App() {
               <button
                 className="btn btn-secondary"
                 onClick={handleRunSingleTest}
-                disabled={testFeatureMutation.isPending || ensureLlamaMutation.isPending}
+                disabled={
+                  testBatchMutation.isPending ||
+                  isJobRunning ||
+                  ensureLlamaMutation.isPending ||
+                  activeRunExperiments.length === 0
+                }
                 type="button"
               >
                 {ensureLlamaMutation.isPending
                   ? "Preparing model..."
-                  : testFeatureMutation.isPending
-                    ? "Testing feature..."
+                  : testBatchMutation.isPending || isJobRunning
+                    ? "Running feature..."
                     : "Test selected feature"}
               </button>
               {(isJobRunning || cancelJobMutation.isPending || isCancelRequested) && (
@@ -3281,6 +3520,53 @@ function App() {
                 <div>Judge rejected: {runJudgeSummary.rejected}</div>
                 <div>Judge uncertain: {runJudgeSummary.uncertain}</div>
                 <div>Judge errors: {runJudgeSummary.judgeError}</div>
+              </div>
+            )}
+
+            {summaryPreviewRows.length > 0 && (
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Report</th>
+                      <th>Row</th>
+                      {summaryPreviewRows[0].orderedExperimentNames.map((experimentName) => (
+                        <th key={`${experimentName}-value`}>
+                          {experimentName} value
+                        </th>
+                      ))}
+                      {summaryPreviewRows[0].orderedExperimentNames.map((experimentName) => (
+                        <th key={`${experimentName}-duration`}>
+                          {experimentName} duration
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {summaryPreviewRows.map((row) => (
+                      <tr key={`${row.reportIndex}-${row.rowNumber ?? "manual"}`}>
+                        <td>{row.reportIndex}</td>
+                        <td>{row.rowNumber ?? "-"}</td>
+                        {row.orderedExperimentNames.map((experimentName) => {
+                          const entry = row.valuesByExperiment[experimentName];
+                          return (
+                            <td key={`${row.reportIndex}-${experimentName}-value`}>
+                              <code>{entry?.value || "-"}</code>
+                            </td>
+                          );
+                        })}
+                        {row.orderedExperimentNames.map((experimentName) => {
+                          const entry = row.valuesByExperiment[experimentName];
+                          return (
+                            <td key={`${row.reportIndex}-${experimentName}-duration`}>
+                              {typeof entry?.durationMs === "number" ? entry.durationMs : "-"}
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             )}
           </article>
@@ -3570,7 +3856,7 @@ function App() {
           {isLocalSchemaIOPending ? "pending" : "idle"}. Llama setup: {listLocalModelsMutation.status}/
           {ensureLlamaMutation.status}. HF install:{" "}
           {searchHfModelsMutation.status}/{listHfFilesMutation.status}/{downloadHfModelMutation.status}. Tests:{" "}
-          {testFeatureMutation.status}/{testBatchMutation.status}. Extraction:{" "}
+          {testBatchMutation.status}. Extraction:{" "}
           {runExtractionMutation.status}/{cancelExtractionMutation.status}/{extractionJobQuery.status}. Job fetch:{" "}
           {jobQuery.status}.
         </p>
