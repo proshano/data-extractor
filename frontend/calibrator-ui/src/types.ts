@@ -119,6 +119,9 @@ export type SessionState = {
   sample_index: number;
   server_model: string;
   features: Feature[];
+  experiment_profiles?: ExperimentProfile[];
+  active_experiment_id?: string;
+  active_experiment_ids?: string[];
   feature_experiments: Record<string, FeatureExperimentState>;
 };
 

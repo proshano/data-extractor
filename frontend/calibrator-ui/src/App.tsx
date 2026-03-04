@@ -102,6 +102,11 @@ type RunHistoryItem = {
   judgeErrors: number;
 };
 
+type ParsedSchemaDocument = {
+  features: Feature[];
+  featureExperiments: Record<string, FeatureExperimentState>;
+};
+
 const TYPE_HINT_OPTIONS = [
   { value: "string", label: "Short text" },
   { value: "text", label: "Long text" },
@@ -447,6 +452,7 @@ function normalizeSchemaFeature(rawFeature: unknown, index: number): Feature {
   }
 
   const feature = rawFeature as Record<string, unknown>;
+  const featureId = String(feature.id ?? "").trim();
   const name = String(feature.name ?? "").trim();
   if (!name) {
     throw new Error(`Feature #${index + 1} is missing a name.`);
@@ -462,7 +468,7 @@ function normalizeSchemaFeature(rawFeature: unknown, index: number): Feature {
   const typeHint = String(feature.type_hint ?? "").trim();
 
   return {
-    id: ensureFeatureId({ id: "", name } as Feature, index),
+    id: ensureFeatureId({ id: featureId, name } as Feature, index),
     name,
     description,
     missing_value_rule: missingValueRule,
@@ -472,7 +478,7 @@ function normalizeSchemaFeature(rawFeature: unknown, index: number): Feature {
   };
 }
 
-function parseSchemaFeaturesFromJson(content: string): Feature[] {
+function parseSchemaDocumentFromJson(content: string): ParsedSchemaDocument {
   let parsed: unknown = null;
   try {
     parsed = JSON.parse(content);
@@ -499,10 +505,28 @@ function parseSchemaFeaturesFromJson(content: string): Feature[] {
     return nextFeature;
   });
 
-  return normalizeFeatureList(normalized);
+  const features = normalizeFeatureList(normalized);
+  const rawByFeature = (parsed as Record<string, unknown>).feature_experiments;
+  const legacyExperiments = Array.isArray((parsed as Record<string, unknown>).experiment_profiles)
+    ? ((parsed as Record<string, unknown>).experiment_profiles as ExperimentProfile[])
+    : [cloneExperiment(DEFAULT_EXPERIMENT)];
+  const legacyActiveId = (parsed as Record<string, unknown>).active_experiment_id;
+  const legacyActiveIds = (parsed as Record<string, unknown>).active_experiment_ids;
+  const featureExperiments = normalizeFeatureExperiments(
+    rawByFeature,
+    features,
+    legacyExperiments,
+    legacyActiveId,
+    legacyActiveIds,
+  );
+
+  return { features, featureExperiments };
 }
 
-function buildSchemaDocument(features: Feature[]): string {
+function buildSchemaDocument(
+  features: Feature[],
+  featureExperiments: Record<string, FeatureExperimentState>,
+): string {
   const normalizedFeatures = features.map((feature) => {
     const name = feature.name.trim();
     const description = feature.description.trim();
@@ -514,6 +538,7 @@ function buildSchemaDocument(features: Feature[]): string {
 
     if (allowedValues.length > 0) {
       return {
+        id: feature.id,
         name,
         description,
         missing_value_rule: missingValueRule,
@@ -523,6 +548,7 @@ function buildSchemaDocument(features: Feature[]): string {
     }
 
     return {
+      id: feature.id,
       name,
       description,
       missing_value_rule: missingValueRule,
@@ -536,6 +562,7 @@ function buildSchemaDocument(features: Feature[]): string {
       schema_name: "data_extraction_calibrated",
       missing_default: "NA",
       features: normalizedFeatures,
+      feature_experiments: featureExperiments,
     },
     null,
     2,
@@ -678,6 +705,7 @@ function App() {
   const [hfDestinationDir, setHfDestinationDir] = useState("");
   const [hfToken, setHfToken] = useState("");
   const [reportText, setReportText] = useState("");
+  const [summaryActualColumn, setSummaryActualColumn] = useState("");
   const [singleResult, setSingleResult] = useState<FeatureTestResult | null>(null);
   const [jobId, setJobId] = useState<string>("");
   const [lastJobStatus, setLastJobStatus] = useState<string>("");
@@ -699,6 +727,10 @@ function App() {
   const schemaFileInputRef = useRef<HTMLInputElement>(null);
   const recordedJobIdsRef = useRef<Set<string>>(new Set());
   const llamaStatusRef = useRef<LlamaServerStatusResponse | null>(null);
+  const previousSyncedFeatureIdRef = useRef<string>("");
+  const previousSyncedActiveExperimentIdRef = useRef<string>("");
+  const autoPreviewRequestRef = useRef<number>(0);
+  const previewLimitToastShownRef = useRef(false);
 
   const healthQuery = useQuery({
     queryKey: ["health"],
@@ -1082,10 +1114,18 @@ function App() {
 
   const sampleRows = csvData?.preview ?? [];
   const availableColumns = csvData?.columns ?? [];
+  const summaryActualColumnSelectValue = availableColumns.includes(summaryActualColumn) ? summaryActualColumn : "";
   const idColumnSelectValue = availableColumns.includes(session.id_column) ? session.id_column : "";
   const reportColumnSelectValue = availableColumns.includes(session.report_column) ? session.report_column : "";
   const resolvedStudyIdColumn = session.id_column.trim() || csvData?.inferred_id_column || "";
   const safeSampleIndex = Math.max(1, Math.min(session.sample_index || 1, Math.max(sampleRows.length, 1)));
+  const sampleRowByNumber = useMemo(() => {
+    const rowMap = new Map<number, (typeof sampleRows)[number]>();
+    for (const row of sampleRows) {
+      rowMap.set(row.row_number, row);
+    }
+    return rowMap;
+  }, [sampleRows]);
 
   const selectedSampleRow = useMemo(() => {
     const index = safeSampleIndex - 1;
@@ -1096,6 +1136,8 @@ function App() {
   }, [safeSampleIndex, sampleRows]);
 
   const safeReportsToTest = Math.max(1, Math.min(20, Math.floor(reportsToTest || 1)));
+  const requiredPreviewRows = Math.max(1, safeSampleIndex - 1 + safeReportsToTest);
+  const canReloadCsvPreview = Boolean(selectedCsvFile || session.csv_path.trim());
   const selectedBatchReports = useMemo<BatchReportItem[]>(() => {
     if (sampleRows.length > 0) {
       const startIndex = Math.max(0, safeSampleIndex - 1);
@@ -1173,6 +1215,92 @@ function App() {
     }
     listLocalModelsMutation.mutate();
   }, [sessionLoaded]);
+
+  useEffect(() => {
+    if (!csvData) {
+      return;
+    }
+    if (sampleRows.length >= requiredPreviewRows) {
+      autoPreviewRequestRef.current = 0;
+      return;
+    }
+    if (loadCsvByPathMutation.isPending || loadCsvByFileMutation.isPending) {
+      return;
+    }
+    if (!canReloadCsvPreview) {
+      return;
+    }
+
+    const maxPreviewRows = 100;
+    const availableRowCount = csvData.row_count > 0 ? csvData.row_count : requiredPreviewRows;
+    const cappedRequiredRows = Math.min(maxPreviewRows, Math.max(1, Math.min(requiredPreviewRows, availableRowCount)));
+    const targetPreviewRows = Math.max(previewRows, cappedRequiredRows);
+    if (targetPreviewRows <= sampleRows.length) {
+      return;
+    }
+    if (autoPreviewRequestRef.current === targetPreviewRows) {
+      return;
+    }
+
+    autoPreviewRequestRef.current = targetPreviewRows;
+    setPreviewRows(targetPreviewRows);
+
+    if (selectedCsvFile) {
+      loadCsvByFileMutation.mutate({
+        file: selectedCsvFile,
+        previewRows: targetPreviewRows,
+        idColumn: session.id_column,
+        reportColumn: session.report_column,
+      });
+      return;
+    }
+
+    const csvPath = session.csv_path.trim();
+    if (!csvPath) {
+      return;
+    }
+    loadCsvByPathMutation.mutate({
+      path: csvPath,
+      previewRows: targetPreviewRows,
+      idColumn: session.id_column,
+      reportColumn: session.report_column,
+    });
+  }, [
+    csvData,
+    sampleRows.length,
+    requiredPreviewRows,
+    loadCsvByPathMutation,
+    loadCsvByFileMutation,
+    previewRows,
+    selectedCsvFile,
+    session.csv_path,
+    session.id_column,
+    session.report_column,
+    canReloadCsvPreview,
+  ]);
+
+  useEffect(() => {
+    if (!csvData || sampleRows.length === 0) {
+      previewLimitToastShownRef.current = false;
+      return;
+    }
+    if (canReloadCsvPreview) {
+      previewLimitToastShownRef.current = false;
+      return;
+    }
+    if (safeReportsToTest <= sampleRows.length) {
+      previewLimitToastShownRef.current = false;
+      return;
+    }
+    if (!previewLimitToastShownRef.current) {
+      addToast(
+        `Only ${sampleRows.length} cached preview rows are available. Reload CSV to test more reports.`,
+        "info",
+      );
+      previewLimitToastShownRef.current = true;
+    }
+    setReportsToTest(sampleRows.length);
+  }, [csvData, sampleRows.length, canReloadCsvPreview, safeReportsToTest]);
 
   useEffect(() => {
     if (!sessionLoaded) {
@@ -1373,6 +1501,13 @@ function App() {
     if (!selectedFeatureId || experimentProfiles.length === 0) {
       return;
     }
+    const featureChanged = previousSyncedFeatureIdRef.current !== selectedFeatureId;
+    const activeChanged = previousSyncedActiveExperimentIdRef.current !== activeExperimentId;
+    previousSyncedFeatureIdRef.current = selectedFeatureId;
+    previousSyncedActiveExperimentIdRef.current = activeExperimentId;
+    if (!featureChanged && !activeChanged) {
+      return;
+    }
     const nextIndex = experimentProfiles.findIndex((profile) => profile.id === activeExperimentId);
     if (nextIndex >= 0) {
       setSelectedExperimentIndex(nextIndex);
@@ -1380,6 +1515,26 @@ function App() {
       setSelectedExperimentIndex(0);
     }
   }, [experimentProfiles, activeExperimentId, selectedFeatureId]);
+
+  useEffect(() => {
+    if (!summaryActualColumn) {
+      return;
+    }
+    if (!availableColumns.includes(summaryActualColumn)) {
+      setSummaryActualColumn("");
+    }
+  }, [availableColumns, summaryActualColumn]);
+
+  useEffect(() => {
+    if (summaryActualColumn || !selectedFeature?.name?.trim()) {
+      return;
+    }
+    const selectedFeatureName = selectedFeature.name.trim().toLowerCase();
+    const matchingColumn = availableColumns.find((column) => column.trim().toLowerCase() === selectedFeatureName);
+    if (matchingColumn) {
+      setSummaryActualColumn(matchingColumn);
+    }
+  }, [availableColumns, selectedFeature?.name, summaryActualColumn]);
 
   function addToast(message: string, kind: ToastKind): void {
     const id = Date.now() + Math.floor(Math.random() * 1000);
@@ -1656,17 +1811,13 @@ function App() {
 
   async function applySchemaFromFile(file: File, handle: SchemaFileHandle | null): Promise<void> {
     const content = await file.text();
-    const features = parseSchemaFeaturesFromJson(content);
-    const nextFeatureExperiments: Record<string, FeatureExperimentState> = {};
-    for (const feature of features) {
-      nextFeatureExperiments[feature.id] = createDefaultFeatureExperimentState();
-    }
+    const { features, featureExperiments } = parseSchemaDocumentFromJson(content);
     setSchemaFileHandle(handle);
     setSession((prev) => ({
       ...prev,
       schema_path: "",
       features,
-      feature_experiments: nextFeatureExperiments,
+      feature_experiments: featureExperiments,
     }));
     setSelectedFeatureIndex(0);
     addToast(`Feature set loaded from ${file.name}.`, "success");
@@ -1727,7 +1878,7 @@ function App() {
 
   async function saveSchemaToFileHandle(handle: SchemaFileHandle): Promise<void> {
     const writable = await handle.createWritable();
-    await writable.write(buildSchemaDocument(session.features));
+    await writable.write(buildSchemaDocument(session.features, session.feature_experiments));
     await writable.close();
     setSchemaFileHandle(handle);
     setSession((prev) => ({
@@ -1738,7 +1889,10 @@ function App() {
   }
 
   function triggerSchemaDownloadFallback(): void {
-    const blob = new Blob([buildSchemaDocument(session.features)], { type: "application/json;charset=utf-8" });
+    const blob = new Blob(
+      [buildSchemaDocument(session.features, session.feature_experiments)],
+      { type: "application/json;charset=utf-8" },
+    );
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
@@ -2317,10 +2471,24 @@ function App() {
     return rows.map((row) => ({
       reportIndex: row.reportIndex,
       rowNumber: row.rowNumber,
+      actualValue:
+        summaryActualColumnSelectValue && row.rowNumber !== null
+          ? resolveColumnValueFromValues(
+              sampleRowByNumber.get(row.rowNumber)?.values ?? {},
+              summaryActualColumnSelectValue,
+            )
+          : "",
       orderedExperimentNames,
       valuesByExperiment: row.valuesByExperiment,
     }));
-  }, [displayReportResults, selectedFeature?.name, activeRunExperiments, activeExperimentName]);
+  }, [
+    displayReportResults,
+    selectedFeature?.name,
+    activeRunExperiments,
+    activeExperimentName,
+    sampleRowByNumber,
+    summaryActualColumnSelectValue,
+  ]);
 
   const reportsTotal = jobQuery.data?.reports_total ?? (jobId ? requestedBatchSize : 0);
   const reportsCompleted = jobQuery.data?.reports_completed ?? displayReportResults.length;
@@ -3342,6 +3510,11 @@ function App() {
                   value={safeReportsToTest}
                   onChange={(event) => setReportsToTest(Number(event.target.value || 1))}
                 />
+                {!canReloadCsvPreview && sampleRows.length > 0 && (
+                  <span className="muted">
+                    Limited to {sampleRows.length} cached preview row(s). Reload CSV to test more.
+                  </span>
+                )}
               </label>
             </div>
 
@@ -3523,13 +3696,32 @@ function App() {
               </div>
             )}
 
+            {availableColumns.length > 0 && (
+              <label>
+                Run summary reference column (actual CSV value)
+                <select
+                  value={summaryActualColumnSelectValue}
+                  onChange={(event) => setSummaryActualColumn(event.target.value)}
+                >
+                  <option value="">None</option>
+                  {availableColumns.map((column) => (
+                    <option key={`summary-actual-${column}`} value={column}>
+                      {column}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+
             {summaryPreviewRows.length > 0 && (
               <div className="table-wrap">
                 <table>
                   <thead>
                     <tr>
-                      <th>Report</th>
                       <th>Row</th>
+                      {summaryActualColumnSelectValue && (
+                        <th>Actual ({summaryActualColumnSelectValue})</th>
+                      )}
                       {summaryPreviewRows[0].orderedExperimentNames.map((experimentName) => (
                         <th key={`${experimentName}-value`}>
                           {experimentName} value
@@ -3545,8 +3737,12 @@ function App() {
                   <tbody>
                     {summaryPreviewRows.map((row) => (
                       <tr key={`${row.reportIndex}-${row.rowNumber ?? "manual"}`}>
-                        <td>{row.reportIndex}</td>
-                        <td>{row.rowNumber ?? "-"}</td>
+                        <td>{row.rowNumber ?? row.reportIndex}</td>
+                        {summaryActualColumnSelectValue && (
+                          <td>
+                            <code>{row.actualValue || "-"}</code>
+                          </td>
+                        )}
                         {row.orderedExperimentNames.map((experimentName) => {
                           const entry = row.valuesByExperiment[experimentName];
                           return (
