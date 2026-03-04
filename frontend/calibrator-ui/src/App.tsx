@@ -3208,6 +3208,7 @@ function App() {
             <div className="section-title">
               <h2>Experiment Profiles</h2>
               <p>{experimentProfiles.length} prompt variants for this feature.</p>
+              <p className="muted">Profile edits auto-save with your workspace.</p>
             </div>
             <div className="action-row">
               <button className="btn btn-primary" onClick={handleAddExperiment} type="button">
