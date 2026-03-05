@@ -2,6 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LLM_MODELS_DIR="${LLM_MODELS_DIR:-$ROOT_DIR/models}"
 BACKEND_HOST="${BACKEND_HOST:-127.0.0.1}"
 BACKEND_PORT="${BACKEND_PORT:-8000}"
 FRONTEND_HOST="${FRONTEND_HOST:-127.0.0.1}"
@@ -126,6 +127,7 @@ if [[ ! -x "$VENV_PYTHON" ]]; then
   exit 1
 fi
 export PATH="$VENV_DIR/bin:$PATH"
+export LLM_MODELS_DIR
 
 echo "[calibrator-web] Starting backend API on ${BACKEND_HOST}:${BACKEND_PORT}"
 BACKEND_UVICORN_ARGS=(

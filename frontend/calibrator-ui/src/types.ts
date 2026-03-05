@@ -1,4 +1,5 @@
 export type Feature = {
+  id: string;
   name: string;
   description: string;
   missing_value_rule: string;
@@ -25,6 +26,12 @@ export type ExperimentProfile = {
   reasoning_instructions: string;
   output_instructions: string;
   judge: JudgeConfig;
+};
+
+export type FeatureExperimentState = {
+  experiment_profiles: ExperimentProfile[];
+  active_experiment_id: string;
+  active_experiment_ids: string[];
 };
 
 export type CsvPreviewRow = {
@@ -112,9 +119,10 @@ export type SessionState = {
   sample_index: number;
   server_model: string;
   features: Feature[];
-  experiment_profiles: ExperimentProfile[];
-  active_experiment_id: string;
-  active_experiment_ids: string[];
+  experiment_profiles?: ExperimentProfile[];
+  active_experiment_id?: string;
+  active_experiment_ids?: string[];
+  feature_experiments: Record<string, FeatureExperimentState>;
 };
 
 export type JudgeDecision = "accepted" | "rejected" | "uncertain" | "judge_error";

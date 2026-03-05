@@ -268,6 +268,7 @@ def load_session_state() -> Dict[str, Any]:
             "experiment_profiles": default_experiments,
             "active_experiment_id": default_experiments[0]["id"],
             "active_experiment_ids": [default_experiments[0]["id"]],
+            "feature_experiments": {},
         }
 
     try:
@@ -307,6 +308,7 @@ def load_session_state() -> Dict[str, Any]:
         "experiment_profiles": experiment_profiles,
         "active_experiment_id": active_experiment_id,
         "active_experiment_ids": active_experiment_ids,
+        "feature_experiments": payload.get("feature_experiments", {}),
     }
 
 
@@ -335,6 +337,7 @@ def save_session_state(state: Dict[str, Any]) -> Dict[str, Any]:
         "experiment_profiles": experiment_profiles,
         "active_experiment_id": active_experiment_id,
         "active_experiment_ids": active_experiment_ids,
+        "feature_experiments": state.get("feature_experiments", {}),
     }
 
     STATE_DIR.mkdir(parents=True, exist_ok=True)

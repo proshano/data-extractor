@@ -101,6 +101,7 @@ In the UI, you can:
 
 Feature persistence:
 - The calibrator now auto-saves your workspace (including feature definitions/prompts) and auto-loads it on next launch.
+- Experiment profiles are included in this autosave behavior.
 - Saved state path: `~/.echo_prompt_calibrator/calibrator_state.json`
 
 ## 4c) Web calibration UI (new default for faster iteration)
